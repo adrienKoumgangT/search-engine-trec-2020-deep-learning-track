@@ -19,4 +19,9 @@ LEXICON_PKL = DATA_DIR / 'lexicon.pkl'
 INV_PKL = DATA_DIR / 'inv.pkl'
 INDEX_PKL = DATA_DIR / 'index.pkl'
 STATS_PKL = DATA_DIR / 'stats.pkl'
+DOC_TABLE_PKL = DATA_DIR / 'doc_table.pkl'
+POSTING_LISTS_DIR = DATA_DIR / 'posting_lists'
+POSTING_LISTS_DIR.mkdir(exist_ok=True)
+
+INDEX_MEMORY_CAPACITY=1 << 20   # 64 MB
 
