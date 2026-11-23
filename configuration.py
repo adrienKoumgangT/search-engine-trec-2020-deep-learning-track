@@ -22,6 +22,7 @@ STATS_PKL = DATA_DIR / 'stats.pkl'
 DOC_TABLE_PKL = DATA_DIR / 'doc_table.pkl'
 POSTING_LISTS_DIR = DATA_DIR / 'posting_lists'
 POSTING_LISTS_DIR.mkdir(exist_ok=True)
+POSTING_LISTS_FILE = POSTING_LISTS_DIR / 'posting_list_0.tsv'
 
-INDEX_MEMORY_CAPACITY=1 << 20   # 64 MB
+INDEX_MEMORY_CAPACITY=16 << 20   # 16 MB
 

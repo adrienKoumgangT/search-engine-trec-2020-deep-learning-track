@@ -102,7 +102,7 @@ def build_token_cache(
 if __name__ == "__main__":
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     ensure_extracted()
-    build_token_cache()
+    build_token_cache(max_lines=200_000)
 
     # Quick load-back sanity check
     with open(COLLECTION_TOKENS_PKL, "rb") as f:

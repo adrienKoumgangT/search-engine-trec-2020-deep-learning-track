@@ -4,6 +4,7 @@ import heapq
 import sys
 import time
 from itertools import islice
+from sys import getsizeof
 
 import humanize
 import numpy as np
@@ -16,7 +17,7 @@ from pathlib import  Path
 import csv
 
 from configuration import COLLECTION_TOKENS_PKL, LEXICON_PKL, INV_PKL, INDEX_PKL, STATS_PKL, INDEX_MEMORY_CAPACITY, \
-    POSTING_LISTS_DIR, DOC_TABLE_PKL
+    POSTING_LISTS_DIR, DOC_TABLE_PKL, POSTING_LISTS_FILE
 
 """
 The final index consists of:
@@ -51,16 +52,11 @@ def create_index(passages ,memory_capacity:int|None = INDEX_MEMORY_CAPACITY,post
     posting_lists_count=0
     lexicon:dict[str,LexiconEntry]={}
     dictionary:dict[str,list]={}
-    blocks=[]  # Use index=block_count as blockid
+    blocks={}  # block_path -> block_id
 
     term_postings_per_block={} # -> blockid:(term,posting) Keep track of the next term of the block and it's posting list for that term of that block
 
     block_count=0
-
-    current_chunk=0
-    pos=0
-    #  passages: list[tuple[int, int, list[str], int]] = [] passages.append((docid, pid, tokens, length))
-
     start_time = time.time()
 
 
@@ -74,25 +70,33 @@ def create_index(passages ,memory_capacity:int|None = INDEX_MEMORY_CAPACITY,post
 
         for term,tf in token_tf.items():         # 'term' to be consistent with SPIMI in lectures
 
+
+
+# Memory-limit is calculated as the total length of bits that the text would take on the file .
+# For strings that would be len(str)
+
             if term not in dictionary.keys():
                dictionary[term]=[]
-               current_size+=sys.getsizeof(term)
+               current_size+=len(term)
+               # current_size += sys.getsizeof(dictionary[term])
+               current_size+=1 # for '\t'
 
             posting_list_entry = (docid,tf)
-            current_size+=sys.getsizeof(posting_list_entry)
+            current_size+= 1 # for '\t'
+            current_size+=len(str(docid))
+            current_size+=len(str(tf))
+            current_size+=1  # for ':'
+
+            # current_size+=sys.getsizeof(posting_list_entry)
             update_term_to_lexicon(term,lexicon,tf)
             dictionary[term].append(posting_list_entry)
-            # current_chunk = get_size(dictionary)
             doc_table[docid]= (pid,length) # Should be the same as  document index
-            # print(f"Size of block {block_count} is {current_size}")
 
             if current_size>memory_capacity :
-                print(f"Size {current_size} exceeds {memory_capacity} , writting block {block_count}")
-                block_count, current_size = writte_block_to_disk(block_count, block_dir, blocks, current_size,
+                block_count, current_size = write_block_to_disk(block_count, block_dir, blocks,
                                                                  dictionary)
     if dictionary:
-        writte_block_to_disk(block_count, block_dir, blocks, current_size,
-                                                         dictionary) # Flush the remaining elements to a  block
+        write_block_to_disk(block_count, block_dir, blocks,dictionary) # Flush the remaining elements to a  block
 
     # MERGE step
 
@@ -101,36 +105,36 @@ def create_index(passages ,memory_capacity:int|None = INDEX_MEMORY_CAPACITY,post
 
     with open( posting_lists_dir / f'posting_list_{posting_lists_count}.tsv',mode='wb') as posting_lists_file:
 
-        block_files ={}  # block_path -> (file)  ; to avoid opening the file repeatedly and save time
+        block_files ={}  # block_id -> (file)  ; to avoid opening the file repeatedly and save time
 
         open_block_files(block_files, blocks)
 
-        for block_path in blocks:  # Initialise min-heap H with the first (term, blockid) from each block
-            term,postings=read_next_block_line(block_path,block_files)
-            term_postings_per_block[block_path] = (term, postings)
-            heapq.heappush(min_heap,(term,block_path))
+        for block_path,block_id in blocks.items():  # Initialise min-heap H with the first (term, blockid) from each block
+            term,postings=read_next_block_line(block_id,block_files)
+            term_postings_per_block[block_id] = (term, postings)
+            heapq.heappush(min_heap,(term,block_id))
 
         while min_heap:
-            term,block_path = heapq.heappop(min_heap)
-            postings  = term_postings_per_block[block_path][1]
+            term,block_id = heapq.heappop(min_heap)
+            postings  = term_postings_per_block[block_id][1]
 
             while min_heap and min_heap[0][0] == term:
 
-                t, next_block_path = heapq.heappop(min_heap)
+                t, next_block_id = heapq.heappop(min_heap)
 
                  # If the term exists in blockid' , reading just the term's postings from the dict should be enough since
                 # the terms were sorted when inserted to the block , and therefore the dict should contain the next one
-                next_block_postings = term_postings_per_block[next_block_path][1] # to get the next (and minimum) term of the block
+                next_block_postings = term_postings_per_block[next_block_id][1] # to get the next (and minimum) term of the block
                 postings.extend(next_block_postings)
-                next_term, next_term_postings = read_next_block_line(next_block_path,block_files)
+                next_term, next_term_postings = read_next_block_line(next_block_id,block_files)
                 if next_term is not None:
-                    term_postings_per_block[next_block_path]=(next_term,next_term_postings)
-                    heapq.heappush(min_heap,(next_term,next_block_path))
+                    term_postings_per_block[next_block_id]=(next_term,next_term_postings)
+                    heapq.heappush(min_heap,(next_term,next_block_id))
 
-            new_term,new_postings = read_next_block_line(block_path, block_files)
+            new_term,new_postings = read_next_block_line(block_id, block_files)
             if new_term is not None:
-                heapq.heappush(min_heap, (new_term, block_path))
-                term_postings_per_block[block_path] = (new_term, new_postings)
+                heapq.heappush(min_heap, (new_term, block_id))
+                term_postings_per_block[block_id] = (new_term, new_postings)
 
             postings=sorted(postings,key=lambda x:x[0])
             write_posting_list_and_update_lexicon(term,postings,posting_lists_file,lexicon)
@@ -139,7 +143,7 @@ def create_index(passages ,memory_capacity:int|None = INDEX_MEMORY_CAPACITY,post
     collection_statistics['total_documents']=len(passages)
     collection_statistics['average_document_length']=total_doc_length/len(passages)
 
-    close_block_files(block_files,blocks)
+    close_block_files(block_files)
 
     end_time = time.time()
     print(f"CREATING THE INDEX TOOK {end_time-start_time} seconds ")
@@ -148,12 +152,12 @@ def create_index(passages ,memory_capacity:int|None = INDEX_MEMORY_CAPACITY,post
 
 
 def open_block_files(block_files, blocks):
-    for block_path in blocks:
-        if not block_files[block_path]:
+    for block_path,block_id in blocks.items():
+        if  block_id not  in block_files:
             block_file = open(block_path, mode='r', encoding='utf-8')
-            block_files[block_path] = block_file
+            block_files[block_id] = block_file
 
-def close_block_files(block_files, blocks):
+def close_block_files(block_files):
     for _, file in block_files.items():
         file.close()
     block_files.clear()
@@ -161,12 +165,12 @@ def close_block_files(block_files, blocks):
 
 
 
-def writte_block_to_disk(block_count, block_dir, blocks, current_size, dictionary):
+def write_block_to_disk(block_count, block_dir, blocks, dictionary):
     block_path = block_dir / f'block_{block_count}.tsv'
     terms_sorted = sorted(dictionary.keys())
     write_block(dictionary, terms_sorted, block_path)
+    blocks[block_path] = block_count
     block_count += 1
-    blocks.append(block_path)
     dictionary.clear()
     current_size = 0
     return block_count, current_size
@@ -202,35 +206,17 @@ def write_posting_list_and_update_lexicon(term: str,postings:list[tuple[int,int]
     lexicon[term].position_offset=offset
     lexicon[term].position_length=length
 
-def read_next_block_line(block_path:str,block_files:dir):
+
+
+def read_next_block_line(block_id,block_files:dir):
     """
     Reads the next term ,posting ,of the file
-    :param block_path:
+    :param block_id:
     :param block_files:
     :return:
     """
-    # file= open(block_path)
-    # file.readline()
-    block_reader = csv.reader(block_files[block_path])
-    row = next(block_reader, None)
-    if row is None:
-        return None,None
-    term = row[0]
-    postings = []
-    for element in row[1].split(" "):
-        docid, tf = element.split(":")
-        postings.append((int(docid), int(tf)))
-    return term, postings
-
-def read_next_block_line(block_path:str,block_files:dir):
-    """
-    Reads the next term ,posting ,of the file
-    :param block_path:
-    :param block_files:
-    :return:
-    """
-    block_reader = csv.reader(block_files[block_path])
-
+    block_reader = csv.reader(block_files[block_id],delimiter="\t",
+                                         quoting=csv.QUOTE_NONE, escapechar="\\")
     row = next(block_reader, None)
     if row is None:
         return None,None
@@ -292,7 +278,7 @@ if __name__=='__main__':
 
         print()
         print(f"Indexing {len(passages_collection)} passages")
-        lexicon,collection_statistics,doc_table=create_index(passages_collection)
+        lexicon,collection_statistics,doc_table=create_index(passages_collection[:200_000])
 
         with open(LEXICON_PKL, 'wb') as f:
             pickle.dump(lexicon, f)
@@ -311,7 +297,7 @@ if __name__=='__main__':
             print()
             print(f'The Document Table requires {humanize.naturalsize(os.path.getsize(DOC_TABLE_PKL))}')
 
-            print(f"The posting files require {humanize.naturalsize(os.path.getsize(POSTING_LISTS_DIR))} ")
+            print(f"The posting files require {humanize.naturalsize(os.path.getsize(POSTING_LISTS_FILE))} ")
     else:
         print(f"Loading lexicon from {LEXICON_PKL}")
         with open(LEXICON_PKL, "rb") as f:
@@ -328,8 +314,7 @@ if __name__=='__main__':
             stats = pickle.load(f)
 
     print()
-    for l in list(islice(lex.items(), 10)):
-        print(l)
+
 
 
 
