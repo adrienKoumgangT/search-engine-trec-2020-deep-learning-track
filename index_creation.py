@@ -12,8 +12,9 @@ from pathlib import Path
 from tqdm import tqdm
 
 from configuration import COLLECTION_TOKENS_PKL, LEXICON_PKL, STATS_PKL, INDEX_MEMORY_CAPACITY, \
-    POSTING_LISTS_DIR, DOC_TABLE_PKL, POSTING_LISTS_FILE, TEST_POSTING_LISTS_FILE, COLLECTION_TSV
-from document_processing import iter_collection
+    POSTING_LISTS_DIR, DOC_TABLE_PKL, POSTING_LISTS_FILE, TEST_POSTING_LISTS_FILE, COLLECTION_TSV, TOY_COLLECTION_TSV, \
+    TEST_POSTING_LISTS_DIR
+from document_processing import iter_collection, process_text
 
 """
 The final index consists of:
@@ -29,7 +30,6 @@ from dataclasses import dataclass
 
 @dataclass
 class LexiconEntry:
-    term: str
     df: int = 0
     cf: int = 0
     position_offset:int=-1 # in bytes
@@ -79,7 +79,9 @@ def create_index(tsv_path: Path = COLLECTION_TSV ,
                                 use_stopwords: bool = True,
                                 use_stemming: bool = True,
                                 max_lines: int | None = None,
-                                memory_capacity:int = INDEX_MEMORY_CAPACITY,posting_lists_dir = POSTING_LISTS_DIR) :
+                                memory_capacity:int = INDEX_MEMORY_CAPACITY,posting_lists_dir = POSTING_LISTS_DIR,
+                                posting_lists_path:str|None|Path=None,
+                 ) :
 
 
     doc_table= {}
@@ -176,8 +178,8 @@ def create_index(tsv_path: Path = COLLECTION_TSV ,
 
     k= len(blocks)
     min_heap = []
-
-    with open( posting_lists_dir / f'posting_list_{posting_lists_count}.tsv',mode='wb') as posting_lists_file:
+    posting_lists_path = posting_lists_path if posting_lists_path is not None else posting_lists_dir / f'posting_list_{posting_lists_count}.tsv'
+    with open( posting_lists_path,mode='wb') as posting_lists_file:
 
         block_files ={}  # block_id -> (file)  ; to avoid opening the file repeatedly and save time
 
@@ -272,7 +274,7 @@ def update_term_to_lexicon(term:str,lexicon:dict[str,LexiconEntry],
         lexicon[term].cf+=tf
         lexicon[term].df+=1
     else:
-        lexicon[term]=LexiconEntry(term,1,tf)
+        lexicon[term]=LexiconEntry(1,tf)
 
 def write_block(postings_stream: dict,terms_sorted, block_path) -> str:
 
@@ -305,10 +307,7 @@ def read_next_block_line(block_id,block_files:dict):
     :param block_files:
     :return:
     """
-    # block_reader = csv.reader(block_files[block_id],delimiter="\t",
-    #                                      quoting=csv.QUOTE_NONE, escapechar="\\")
     block_reader = block_files[block_id]
-    # file = open(block_files[block_id])
     line  =  block_reader.readline()
     return extract_term_postings_by_line(line)
 
@@ -354,6 +353,8 @@ def read_posting_list_file(path):
     return posting_per_term
 
 
+
+
 def compare_posting_list_files(first_path,second_path):
     first_posting_per_term = read_posting_list_file(first_path)
     second_posting_per_term = read_posting_list_file(second_path)
@@ -367,14 +368,152 @@ def compare_posting_list_files(first_path,second_path):
 
 
 
-def validate_posting_lists():
+def test_posting_lists_values():
+    ground_truth_posting_lists: dict[str, list[tuple[int, int]]] = {
+        'america': [(0, 1)],
+        'categori': [(4, 1)],
+        'deep': [(4, 1)],
+        'footbal': [(1, 2)],
+        'form': [(1, 1)],
+        'galician': [(3, 1)],
+        'general': [(1, 1)],
+        'languag': [(2, 1), (3, 1), (4, 1)],
+        'larg': [(4, 1)],
+        'learn': [(2, 1), (4, 1)],
+        'llms': [(4, 1)],
+        'mean': [(1, 1)],
+        'minor': [(3, 1)],
+        'model': [(4, 2)],
+        'occitan': [(3, 1)],
+        'state': [(0, 1)],
+        'teach': [(2, 1)],
+        'u': [(0, 1)],
+        'unit': [(0, 1)],
+        'word': [(1, 1)],
+    }
     posting_per_term = read_posting_list_file(TEST_POSTING_LISTS_FILE)
+    assert list(posting_per_term) == sorted(posting_per_term), "Terms are not written in sorted order"
 
-def validate_lexicon():
-    pass
+    for term,ground_term in zip(posting_per_term,ground_truth_posting_lists): # To also keep track of the order
+        assert term==ground_term , f"Term {term} of posting_per_term does not match Term {ground_term} of ground_truth_posting_lists"
+        for (doc_id,tf),(doc_id_ground_truth,tf_ground_truth) in zip(posting_per_term[term],ground_truth_posting_lists[term]):
+            assert doc_id == doc_id_ground_truth
+            assert tf == tf_ground_truth
+    assert_elements_present(posting_per_term,ground_truth_posting_lists)
+    print("Posting lists do not have any extra terms not present in ground_truth_posting_lists")
+    assert_elements_present(ground_truth_posting_lists,posting_per_term)
+    print("No term present in ground_truth_posting_lists is missing from the Posting lists")
 
-def test_index_creation():
-    pass
+    print("Posting Lists passed")
+
+
+
+
+
+def test_doc_table_values(doc_table):
+    assert isinstance(doc_table, dict)
+    ground_truth_doc_table: dict[int, tuple[str, int]] = {
+        0: (0, 4),
+        1: (1, 6),
+        2: (2, 3),
+        3: (3, 4),
+        4: (4, 8),
+    }
+    # doc_table[docid] = (pid, length)  # Should be the same as  document index
+
+    for doc_id in doc_table:
+        assert doc_id in ground_truth_doc_table,f"DocId{doc_id} wrongly added to the doc_table"
+        assert doc_table[doc_id][0]==ground_truth_doc_table[doc_id][0],"pid do not match"
+        assert doc_table[doc_id][1] == ground_truth_doc_table[doc_id][1], "length of  do not match"
+    assert_elements_present(doc_table,ground_truth_doc_table)
+    print("Document table test passed")
+
+def test_lexicon_values(lexicon):
+    assert isinstance(lexicon, dict), " THE Datatype of lexicon does not match"
+    ground_truth_lexicon: dict[str, LexiconEntry] = {
+        'america': LexiconEntry(df=1, cf=1, position_offset=0),
+        'categori': LexiconEntry(df=1, cf=1, position_offset=12),
+        'deep': LexiconEntry(df=1, cf=1, position_offset=25),
+        'footbal': LexiconEntry(df=1, cf=2, position_offset=34),
+        'form': LexiconEntry(df=1, cf=1, position_offset=46),
+        'galician': LexiconEntry(df=1, cf=1, position_offset=55),
+        'general': LexiconEntry(df=1, cf=1, position_offset=68),
+        'languag': LexiconEntry(df=3, cf=3, position_offset=80),
+        'larg': LexiconEntry(df=1, cf=1, position_offset=100),
+        'learn': LexiconEntry(df=2, cf=2, position_offset=109),
+        'llms': LexiconEntry(df=1, cf=1, position_offset=123),
+        'mean': LexiconEntry(df=1, cf=1, position_offset=132),
+        'minor': LexiconEntry(df=1, cf=1, position_offset=141),
+        'model': LexiconEntry(df=1, cf=2, position_offset=151),
+        'occitan': LexiconEntry(df=1, cf=1, position_offset=161),
+        'state': LexiconEntry(df=1, cf=1, position_offset=173),
+        'teach': LexiconEntry(df=1, cf=1, position_offset=183),
+        'u': LexiconEntry(df=1, cf=1, position_offset=193),
+        'unit': LexiconEntry(df=1, cf=1, position_offset=199),
+        'word': LexiconEntry(df=1, cf=1, position_offset=208),
+    }
+
+    for term in lexicon :
+        assert term in ground_truth_lexicon , f"Term {term} is wrongly added to the lexicon"
+        assert lexicon[term].df == ground_truth_lexicon[term].df, f"Df={lexicon[term].df} of {term} does not match the ground truth df={ground_truth_lexicon[term].df}"
+        assert lexicon[term].cf == ground_truth_lexicon[term].cf, f"Cf={lexicon[term].cf} of {term} does not match the ground truth cf={ground_truth_lexicon[term].cf}"
+        assert lexicon[term].position_offset == ground_truth_lexicon[term].position_offset, f"position_offset={lexicon[term].position_offset} of {term} does not match the ground truth position_offset={ground_truth_lexicon[term].position_offset}"
+    assert_elements_present(lexicon,ground_truth_lexicon)
+    print("Lexicon does not have any extra terms not present in ground_truth_lexicon")
+    assert_elements_present(ground_truth_lexicon,lexicon)
+    print("No term present in ground_truth_lexicon is missing from the lexicon")
+    print("Lexicon test passed")
+
+
+
+
+
+def pre_process_toy_collection():
+    text = []
+    with open(TOY_COLLECTION_TSV , mode="r") as file:
+        for i,line in enumerate(file):
+            text.append([i,process_text(line)[1:]])
+    print(text)
+
+
+
+def assert_elements_present(ls1,ls2):
+    for e in ls1:
+        assert e in ls2 , f"Element{e} is not present "
+
+def test_index_creation(toy_collection=TOY_COLLECTION_TSV):
+    lexicon,collection_statistics,doc_table=create_index(
+        toy_collection,
+        posting_lists_dir=TEST_POSTING_LISTS_DIR,
+    )
+    test_lexicon_values(lexicon)
+    test_doc_table_values(doc_table)
+    test_posting_lists_values()
+    print("INDEX Construction TEST PASSED SUCCESSFULLY")
+
+def test_merging_of_index(toy_collection=TOY_COLLECTION_TSV):
+    """To test this  • merging: the final index built with a buffer so small that it forces several intermediate runs must
+be identical to the one built with a single run
+"""
+    big_memory_capacity=3000<<20  #     3.1 GB  big buffer to create the index by a single block
+    small_memory_capacity = 2<<3    # 16 Bytes  small buffer
+    big_lexicon,collection_statistics,big_doc_table =create_index(toy_collection,memory_capacity=big_memory_capacity,posting_lists_path=TEST_POSTING_LISTS_DIR/'posting_lists_big.tsv')
+    small_lexicon,collection_statistics,small_doc_table =create_index(toy_collection,memory_capacity=small_memory_capacity,posting_lists_path=TEST_POSTING_LISTS_DIR/'posting_lists_small.tsv')
+    assert big_doc_table==small_doc_table , "The document tables do not match"
+    import filecmp
+    are_identical = filecmp.cmp(TEST_POSTING_LISTS_DIR/'posting_lists_big.tsv', TEST_POSTING_LISTS_DIR/'posting_lists_small.tsv', shallow=False)
+    assert are_identical, "The posting lists file generated with small buffer is different from the posting lists file generated by a single run"
+    print("INDEX Merge TEST PASSED SUCCESSFULLY")
+
+
+
+
+
+
+
+# if __name__ == '__main__':
+#     test_index_creation()
+#     test_merging_of_index()
 
 
 if __name__=='__main__':
