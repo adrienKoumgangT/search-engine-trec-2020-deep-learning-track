@@ -8,11 +8,12 @@ import os
 import pickle
 import psutil
 from collections import Counter
-
+from pathlib import Path
 from tqdm import tqdm
 
-from configuration import COLLECTION_TOKENS_PKL, LEXICON_PKL, INV_PKL, INDEX_PKL, STATS_PKL, INDEX_MEMORY_CAPACITY, \
-    POSTING_LISTS_DIR, DOC_TABLE_PKL, POSTING_LISTS_FILE
+from configuration import COLLECTION_TOKENS_PKL, LEXICON_PKL, STATS_PKL, INDEX_MEMORY_CAPACITY, \
+    POSTING_LISTS_DIR, DOC_TABLE_PKL, POSTING_LISTS_FILE, TEST_POSTING_LISTS_FILE, COLLECTION_TSV
+from document_processing import iter_collection
 
 """
 The final index consists of:
@@ -74,7 +75,12 @@ def peak_memory_bytes() -> int:
 
 
 
-def create_index(passages ,memory_capacity:int = INDEX_MEMORY_CAPACITY,posting_lists_dir = POSTING_LISTS_DIR) :
+def create_index(tsv_path: Path = COLLECTION_TSV ,
+                                use_stopwords: bool = True,
+                                use_stemming: bool = True,
+                                max_lines: int | None = None,
+                                memory_capacity:int = INDEX_MEMORY_CAPACITY,posting_lists_dir = POSTING_LISTS_DIR) :
+
 
     doc_table= {}
 
@@ -94,48 +100,69 @@ def create_index(passages ,memory_capacity:int = INDEX_MEMORY_CAPACITY,posting_l
     start_time = time.time()
     total_postings = 0
     log_section("Indexing")
-    log_stat("Passages to index", f"{len(passages):,}")
     log_stat("Block buffer limit", fmt_size(memory_capacity))
+    # We need an approximate total for tqdm. 8,841,823 is the MS MARCO v1
+    # collection passage count; if you use max_lines, clamp it.
+    total_passages = 8_841_823
+    if max_lines is not None:
+        total_passages = min(total_passages, max_lines)
 
 
-    for passage in tqdm(passages, desc='Indexing', total=len(passages)):
-        docid, pid, tokens, length = passage
-        # compute term frequencies in the document
-        token_tf = Counter(tokens)
-        total_doc_length+=length
-        block_dir = posting_lists_dir / 'blocks'
-        block_dir.mkdir(parents=True, exist_ok=True)
 
-        for term,tf in token_tf.items():         # 'term' to be consistent with SPIMI in lectures
+    log_stat("Passages to index", f"{total_passages}")
+
+    lengths_sum = 0
+    lengths_min: int | None = None
+    lengths_max = 0
+
+    with tqdm(total=total_passages, desc="Indexing") as bar:
+        for docid, pid, tokens, length in iter_collection(
+                tsv_path,
+                use_stopwords=use_stopwords,
+                use_stemming=use_stemming,
+                max_lines=max_lines,
+                report=False,  # tqdm is the progress reporter here
+        ):
+            # compute term frequencies in the document
+            token_tf = Counter(tokens)
+            total_doc_length+=length
+            block_dir = posting_lists_dir / 'blocks'
+            block_dir.mkdir(parents=True, exist_ok=True)
+
+            for term,tf in token_tf.items():         # 'term' to be consistent with SPIMI in lectures
 
 
-# Memory-limit is calculated as the total length of bits that the text would take on the file .
-# For strings that would be len(str)
+    # Memory-limit is calculated as the total length of bits that the text would take on the file .
+    # For strings that would be len(str)
 
-            if term not in dictionary.keys():
-               dictionary[term]=[]
-               current_size+=len(term)
-               current_size+=1 # for '\t'
+                if term not in dictionary.keys():
+                   dictionary[term]=[]
+                   current_size+=len(term)
+                   current_size+=1 # for '\t'
 
-            posting_list_entry = (docid,tf)
-            current_size+= 1 # for '\t'
-            current_size+=len(str(docid))
-            current_size+=len(str(tf))
-            current_size+=1  # for ':'
+                posting_list_entry = (docid,tf)
+                current_size+= 1 # for '\t'
+                current_size+=len(str(docid))
+                current_size+=len(str(tf))
+                current_size+=1  # for ':'
 
-            # current_size+=sys.getsizeof(posting_list_entry)
-            update_term_to_lexicon(term,lexicon,tf)
-            dictionary[term].append(posting_list_entry)
-            total_postings += 1
-            doc_table[docid]= (pid,length) # Should be the same as  document index
+                # current_size+=sys.getsizeof(posting_list_entry)
+                update_term_to_lexicon(term,lexicon,tf)
+                dictionary[term].append(posting_list_entry)
+                total_postings += 1
+                doc_table[docid]= (pid,length) # Should be the same as  document index
 
-            if current_size>memory_capacity :
-                block_count = write_block_to_disk(block_count, block_dir, blocks,
-                                                                 dictionary)
-                current_size=0
-    if dictionary:
-        write_block_to_disk(block_count, block_dir, blocks,dictionary) # Flush the remaining elements to a  block
-    build_end = time.time()  # end of the block-building phase
+                if current_size>memory_capacity :
+                    block_count = write_block_to_disk(block_count, block_dir, blocks,dictionary)
+                    current_size=0
+            bar.update(1)
+        if dictionary:
+            write_block_to_disk(block_count, block_dir, blocks,dictionary) # Flush the remaining elements to a  block
+        build_end = time.time()  # end of the block-building phase
+        lengths_sum += length
+        lengths_min = length if lengths_min is None else min(lengths_min, length)
+        lengths_max = max(lengths_max, length)
+        bar.update(1)
 
     # MERGE step
 
@@ -166,7 +193,7 @@ def create_index(passages ,memory_capacity:int = INDEX_MEMORY_CAPACITY,posting_l
             term,block_id = heapq.heappop(min_heap)
             postings  = term_postings_per_block[block_id][1]
 
-            #The phase where all postings lists belonging to a term , is collected  from each block
+            #The phase where all posting lists belonging to a term , is collected  from each block
             while min_heap and min_heap[0][0] == term:
 
                 t, next_block_id = heapq.heappop(min_heap)
@@ -187,15 +214,14 @@ def create_index(passages ,memory_capacity:int = INDEX_MEMORY_CAPACITY,posting_l
 
             postings=sorted(postings,key=lambda x:x[0]) # sorting by docid ascending order
             write_posting_list_and_update_lexicon(term,postings,posting_lists_file,lexicon)
+
             merge_bar.update(1)
-
-
 
 
     merge_bar.close()
     merge_end = time.time()  # end of the merge phase
-    collection_statistics['total_documents']=len(passages)
-    collection_statistics['average_document_length']=total_doc_length/len(passages)
+    collection_statistics['total_documents']=total_passages
+    collection_statistics['average_document_length']=total_doc_length/total_passages
 
     close_block_files(block_files)
 
@@ -263,8 +289,8 @@ def write_posting_list_and_update_lexicon(term: str,postings:list[tuple[int,int]
 
     offset = posting_list_file.tell()
 
-    postings = " ".join(f"{docid}:{tf}" for docid, tf in postings)
-    row = f'{term}\t{postings}\n'.encode()
+    term_postings = " ".join(f"{docid}:{tf}" for docid, tf in postings)
+    row = f'{term}\t{term_postings}\n'.encode()
     posting_list_file.write(row)
     length = posting_list_file.tell()-offset
     lexicon[term].position_offset=offset
@@ -284,12 +310,16 @@ def read_next_block_line(block_id,block_files:dict):
     block_reader = block_files[block_id]
     # file = open(block_files[block_id])
     line  =  block_reader.readline()
+    return extract_term_postings_by_line(line)
+
+
+def extract_term_postings_by_line(line):
     if not line:  # end of file
         return None, None
-    row = line.split("\t",1)
-    term = row[0]
-    postings = []
-    if len(row>1):
+    row = line.split("\t", 1)
+    if len(row) > 1:
+        term = row[0]
+        postings = []
         for element in row[1].split(" "):
             docid, tf = element.split(":")
             postings.append((int(docid), int(tf)))
@@ -297,30 +327,62 @@ def read_next_block_line(block_id,block_files:dict):
 
 
 
+def read_posting_list_of_term(path,term_searching:str):
+    """ Used in query-time to search the posting list of a specific term of the query"""
+    with open(path,mode="rb",encoding='utf-8') as posting_file:
+        if term_searching :
+            lexicon={}
+            with open(LEXICON_PKL, "rb") as f:
+                lexicon: dict[str, LexiconEntry] = pickle.load(f)
+            if term_searching not in lexicon:
+                return None,None
+            po = lexicon[term_searching].position_offset
+            pl = lexicon[term_searching].position_length
+            posting_file.seek(po)
+            line = posting_file.read(pl).decode(encoding="utf-8")
+            return extract_term_postings_by_line(line)[1]
 
-def ensure_preprocessed() -> None:
-    if not COLLECTION_TOKENS_PKL.exists():
-        raise FileNotFoundError(f"Missing collections tokens: {COLLECTION_TOKENS_PKL}")
+
+
+def read_posting_list_file(path):
+    """ Used in regression test to validate the posting list values of the toy collection"""
+    posting_per_term = {}
+    with open(path, mode="r", encoding='utf-8') as posting_file:
+        for line in posting_file:
+            term, postings = extract_term_postings_by_line(line)
+            posting_per_term[term] = postings
+    return posting_per_term
+
+
+def compare_posting_list_files(first_path,second_path):
+    first_posting_per_term = read_posting_list_file(first_path)
+    second_posting_per_term = read_posting_list_file(second_path)
+
+    for term1,term2 in zip(first_posting_per_term,second_posting_per_term):
+        assert term1==term2
+        for (docid1,tf1),(docid2,tf2) in zip(first_posting_per_term[term1],second_posting_per_term[term2]):
+            assert docid1==docid2
+            assert tf1==tf2
+    print("THE POSTING FILES ARE IDENTICAL")
+
+
+
+def validate_posting_lists():
+    posting_per_term = read_posting_list_file(TEST_POSTING_LISTS_FILE)
+
+def validate_lexicon():
+    pass
+
+def test_index_creation():
+    pass
 
 
 if __name__=='__main__':
-    ensure_preprocessed()
+
     if not LEXICON_PKL.exists():
 
-        # Quick load-back sanity check
-        with open(COLLECTION_TOKENS_PKL, "rb") as f:
-            collection_tokens = pickle.load(f)
 
-        passages_collection = collection_tokens["passages"]
-        log_section("Preprocessed collection")
-        log_stat("Passages loaded", f"{len(passages_collection):,}")
-        log_stat("Processing flags", collection_tokens.get("config"))
-        print("  Sample passages:")
-        for passage in passages_collection[:5]:
-            docid, pid, tokens, length = passage
-            print(f"    docid={docid} pid={pid} |d|={length} tokens={tokens[:10]}...")
-
-        lexicon,collection_statistics,doc_table=create_index(passages_collection[:-1])
+        lexicon,collection_statistics,doc_table=create_index()
 
         with open(LEXICON_PKL, 'wb') as f:
             pickle.dump(lexicon, f)
@@ -353,3 +415,5 @@ if __name__=='__main__':
         log_stat("Average document length", f"{stats['average_document_length']:.2f}")
 
     print()
+
+
